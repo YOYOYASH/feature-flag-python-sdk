@@ -6,6 +6,10 @@ from utils.hash_utils import hash_and_assign_bucket
 from utils.rules_utils import rules_pass, assign_variant
 
 
+EXPOSURE_BUFFER_LIMIT =  100
+BATCH_SIZE_LIMIT = 50
+
+
 class FeatureFlagClient:
     def __init__(self,api_key,service_url) -> None:
         self.api_key = api_key
@@ -16,6 +20,11 @@ class FeatureFlagClient:
         self._runnig = False
         self._exposure_buffer = deque()
     
+    async def start(self):
+        self._runnig = True
+        await self.start_exposure_poll()
+
+
     def _build_cache(self,flags:list[dict]) -> dict:
         cache = {}
         for flag in flags:
@@ -114,3 +123,39 @@ class FeatureFlagClient:
 
         except Exception:
             return ""
+        
+    
+    def record_exposure(self,flag_key:str,user_id:str,variant:str,context:dict,created_at:datetime):
+        try:
+            exposure_data = {
+                "flag_key": flag_key,
+                "user_id":user_id,
+                "variant":variant,
+                "context":context,
+                "created_at":created_at
+            }
+            if len(self._exposure_buffer) <= EXPOSURE_BUFFER_LIMIT:
+                self._exposure_buffer.append(exposure_data)
+        except Exception:
+            return
+
+    async def start_exposure_poll(self):
+        while self._runnig:
+            try:
+                url = f"{self.service_url}/v1/sdk/events"
+                headers = {
+                            "X-API-KEY": self.api_key
+                        } 
+                poll_data = []
+
+                while self._exposure_buffer and len(poll_data) <= BATCH_SIZE_LIMIT:
+                    poll_data.append(self._exposure_buffer.popleft())
+
+                async with httpx.AsyncClient() as client:
+                    response = await client.post(url=url, headers=headers,content=poll_data)
+                    response.raise_for_status()
+                
+            except httpx.HTTPStatusError:
+                return
+            except httpx.RequestError:
+                return
