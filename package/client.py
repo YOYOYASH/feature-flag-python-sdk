@@ -1,13 +1,18 @@
 from datetime import datetime, timezone
+import json
 from typing import Optional
 from collections import deque
 import httpx
+import asyncio
+import threading
 from utils.hash_utils import hash_and_assign_bucket
 from utils.rules_utils import rules_pass, assign_variant
 
 
 EXPOSURE_BUFFER_LIMIT =  100
 BATCH_SIZE_LIMIT = 50
+EXPOSURE_SLEEP = 5
+BOOTSTRAP_SLEEP = 60
 
 
 class FeatureFlagClient:
@@ -19,10 +24,29 @@ class FeatureFlagClient:
         self._cache = {}
         self._runnig = False
         self._exposure_buffer = deque()
+        self._polling_task: Optional[asyncio.Task] = None
+        self._exposure_poll_task: Optional[asyncio.Task] = None
     
     async def start(self):
         self._runnig = True
-        await self.start_exposure_poll()
+        self._exposure_poll_task = asyncio.get_event_loop().create_task(self.start_exposure_poll())
+        self._polling_task = asyncio.get_event_loop().create_task(self.start_config_poll())
+
+    async def stop(self):
+        self._runnig = False
+        if self._exposure_poll_task:
+            self._exposure_poll_task.cancel()
+            try:
+                await self._exposure_poll_task
+            except asyncio.CancelledError:
+                pass
+        if self._polling_task:
+            self._polling_task.cancel()
+            try:
+                await self._polling_task
+            except asyncio.CancelledError:
+                pass
+        
 
 
     def _build_cache(self,flags:list[dict]) -> dict:
@@ -59,10 +83,13 @@ class FeatureFlagClient:
         except httpx.RequestError:
             return
 
-    def is_enabled(self,flag_key:str,user:dict,context:Optional[dict] =  None):
+    def is_enabled(self,flag_key:str,user:dict,context:Optional[dict] = None):
         try:
             if not user or not user.get("id"):
                 return False
+            
+            if context is None:
+                context = {}
 
 
             flag = self._cache.get(flag_key)
@@ -84,17 +111,19 @@ class FeatureFlagClient:
             rollout_percentage = flag.get('rollout_percent',0)
 
             assigned_variant = assign_variant(user_assigned_bucket,rollout_percentage,flag.get('variant_weights',{}))
+            
 
             if rollout_percentage == 0:
                 return False
-            if rollout_percentage == 100:
-                return True
-            if  user_assigned_bucket <   rollout_percentage * 100:
-                return True
-            
+            enabled = (
+                            rollout_percentage == 100 or
+                            user_assigned_bucket < rollout_percentage * 100
+                        )
+            if enabled:
+                self.record_exposure(flag_key=flag_key,user_id=user["id"],variant=assigned_variant,context=context,created_at=datetime.now(tz=timezone.utc))
             
 
-            return False
+            return enabled
         except Exception:
             return False
 
@@ -132,7 +161,7 @@ class FeatureFlagClient:
                 "user_id":user_id,
                 "variant":variant,
                 "context":context,
-                "created_at":created_at
+                "created_at":created_at.isoformat()
             }
             if len(self._exposure_buffer) <= EXPOSURE_BUFFER_LIMIT:
                 self._exposure_buffer.append(exposure_data)
@@ -140,22 +169,39 @@ class FeatureFlagClient:
             return
 
     async def start_exposure_poll(self):
-        while self._runnig:
-            try:
-                url = f"{self.service_url}/v1/sdk/events"
-                headers = {
-                            "X-API-KEY": self.api_key
-                        } 
-                poll_data = []
+        retries = 0
+        async with httpx.AsyncClient(timeout=10) as client:
+            while self._runnig:
+                try:
+                    batch = []
+                    while self._exposure_buffer and len(batch) < BATCH_SIZE_LIMIT:
+                        batch.append(self._exposure_buffer.popleft())
 
-                while self._exposure_buffer and len(poll_data) <= BATCH_SIZE_LIMIT:
-                    poll_data.append(self._exposure_buffer.popleft())
 
-                async with httpx.AsyncClient() as client:
-                    response = await client.post(url=url, headers=headers,content=poll_data)
+                    if not batch:
+                        await asyncio.sleep(EXPOSURE_SLEEP)
+                        continue
+
+                    response = await client.post(
+                        f"{self.service_url}/sdk/events",
+                        headers={"X-API-KEY": self.api_key},
+                        json=batch
+                    )
                     response.raise_for_status()
-                
-            except httpx.HTTPStatusError:
-                return
-            except httpx.RequestError:
-                return
+
+
+                    retries = 0  # reset on success
+
+                except (httpx.RequestError, httpx.HTTPStatusError,Exception) as e:
+                    print(e)
+                    retries += 1
+                    await asyncio.sleep(min(2 ** retries, 30))
+    
+ 
+
+    async def start_config_poll(self):
+        try:
+            await self.bootstrap()
+        except Exception:
+            pass
+        await asyncio.sleep(BOOTSTRAP_SLEEP)
